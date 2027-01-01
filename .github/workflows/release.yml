@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check version and prepare notes
+        id: meta
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object { $_.name -eq 'velvet-shell' }).version
+          if (-not $version) { throw 'Velvet version not found in cargo metadata' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          $changelog = Get-Content CHANGELOG.md -Raw -Encoding UTF8
+          $pattern = "(?ms)^## $([regex]::Escape($version))[ \t]*\r?\n(.*?)(?=^## |\z)"
+          if ($changelog -notmatch $pattern) { throw "CHANGELOG.md has no section for $version" }
+          $notes = $Matches[1].Trim() + "`n"
+          [System.IO.File]::WriteAllText("$PWD/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Velvet $version"
+
+      - name: Format and test
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') {
+            throw "Unexpected Inno Setup checksum: $hash"
+          }
+          $inno = Join-Path $env:RUNNER_TEMP 'InnoSetup6'
+          $p = Start-Process -FilePath $installer -ArgumentList '/PORTABLE=1', '/CURRENTUSER', "/DIR=$inno", '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
+          $iscc = Join-Path $inno 'ISCC.exe'
+          $version = '${{ steps.meta.outputs.version }}'
+          $source = (Resolve-Path 'target\release\velvet.exe').Path
+          $output = Join-Path $PWD 'dist'
+          & $iscc "/DAppVersion=$version" "/DAppSource=$source" "/DOutputDir=$output" 'installer\Velvet.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = "dist\Velvet-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { throw "Missing $setup" }
+          Get-Item $setup, 'target\release\velvet.exe' | Select-Object Name, Length
+          Get-FileHash $setup, 'target\release\velvet.exe' -Algorithm SHA256 | Select-Object Path, Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velvet-${{ steps.meta.outputs.version }}
+          path: |
+            target/release/velvet.exe
+            dist/Velvet-Setup-${{ steps.meta.outputs.version }}.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = '${{ steps.meta.outputs.version }}'
+          $setup = "dist/Velvet-Setup-$version.exe"
+          $exe = 'target/release/velvet.exe'
+          $exists = $false
+          try {
+            gh release view $tag 2>$null | Out-Null
+            $exists = ($LASTEXITCODE -eq 0)
+          } catch {
+            $exists = $false
+          }
+          if ($exists) {
+            gh release upload $tag $setup $exe --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "Velvet $version" --notes-file release-notes.md
+          } else {
+            gh release create $tag $setup $exe --title "Velvet $version" --notes-file release-notes.md --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
