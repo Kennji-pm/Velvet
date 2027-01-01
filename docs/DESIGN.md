@@ -551,9 +551,10 @@ version once. It never installs anything by itself.
 
 A release counts if it is neither a draft nor a preview, its number is higher, and it has a file `velvet.exe` in this repository with a
 SHA-256 sum. A program built for ARM64 looks for `velvet-arm64.exe` instead, so neither takes the file of the other. Releases also carry
-`Velvet-Setup-x.y.z.exe`, the Inno Setup installer that puts Velvet under `%LOCALAPPDATA%\Programs\Velvet` for the current user without administrator
-rights; it needs its own SHA-256 sum to be used. The sums are the ones GitHub works out for every uploaded file, and nothing is run before they match.
-They guard against a broken download, not against somebody who can publish releases here; that would take a signature.
+`Velvet-Setup-x.y.z.exe`, the Inno Setup installer for the current user without administrator rights; it defaults to
+`%LOCALAPPDATA%\Programs\Velvet`, lets the user choose another folder, installs the program with its icon, licence and notices, and leaves the
+uninstaller beside it. It needs its own SHA-256 sum to be used. The sums are the ones GitHub works out for every uploaded file, and nothing is
+run before they match. They guard against a broken download, not against somebody who can publish releases here; that would take a signature.
 
 A running program cannot be overwritten, but it can be renamed. A copy that runs from where it was downloaded replaces itself:
 
@@ -564,9 +565,11 @@ A running program cannot be overwritten, but it can be renamed. A copy that runs
    windows by then, the names are changed back, the old version starts, and says what happened.
 4. The new copy deletes `velvet.old.exe` once that is over.
 
-The installed copy takes the setup instead. The download goes to `%TEMP%`, and a PowerShell helper waits for Velvet to end, runs
+The installed copy takes the setup instead, wherever the user chose to install it; the uninstaller beside the program marks such a copy. The
+download goes to `%TEMP%`, and a PowerShell helper waits for Velvet to end, runs
 `Velvet-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS`, starts the installed program
-again and removes the helper and the setup. If a release has no setup, the installed copy falls back to replacing `velvet.exe` as above.
+again and removes the helper and the setup. The setup keeps the chosen folder and whether Velvet starts with Windows, using the standard per-user
+`Run` entry. If a release has no setup, the installed copy falls back to replacing `velvet.exe` as above.
 
 So these have to stay as they are, because older versions rely on them: the names of the files in a release, and the answer to `--version`.
 

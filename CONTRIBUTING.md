@@ -70,7 +70,8 @@ The command names the texts that were cut.
 
 [The workflow](.github/workflows/release.yml) checks that the three agree, runs the tests, builds the standalone `velvet.exe` and the per-user Inno Setup installer
 `Velvet-Setup-x.y.z.exe` (from [installer/Velvet.iss](installer/Velvet.iss)), and publishes both on the GitHub release. The installer needs no administrator rights:
-it puts Velvet in `%LOCALAPPDATA%\Programs\Velvet`. Every copy of Velvet offers the new version within six hours, so try the build before the tag.
+it lets the user choose the folder (default `%LOCALAPPDATA%\Programs\Velvet`), installs Velvet with its icon, licence and notices, adds an uninstaller, and offers
+the standard per-user Windows startup entry. Every copy of Velvet offers the new version within six hours, so try the build before the tag.
 To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
 ## Reporting a problem

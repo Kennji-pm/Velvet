@@ -1,0 +1,16 @@
+Velvet
+A shell for Windows 11
+
+Company: Vastellic Interactive Studios
+Author: _kennji
+Source: https://github.com/Kennji-pm/Velvet
+
+Velvet is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version. See LICENSE in this folder.
+
+Third-party components:
+- velvet-compose, velvet-motion and velvet-shapes are available under
+  either the MIT license or the Apache License 2.0, at your option.
+  Copies are in the licenses folder.

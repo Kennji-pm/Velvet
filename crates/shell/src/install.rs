@@ -21,6 +21,8 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Velvet";
+/// The studio behind Velvet; `_kennji` stays the author.
+const COMPANY: &str = "Vastellic Interactive Studios";
 
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -78,8 +80,12 @@ fn stop(file: &Path) -> Done {
 }
 
 /// Whether this is the installed copy, and not one that runs from where it was downloaded to.
+/// Setup lets the user choose the folder, so the uninstaller beside the program also marks it as installed.
+fn installed_at(exe: &Path, home: &Path) -> bool {
+    exe == home.join("velvet.exe") || exe.parent().is_some_and(|dir| dir.join("unins000.exe").is_file())
+}
 pub fn installed() -> bool {
-    exe() == home().join("velvet.exe")
+    installed_at(&exe(), &home())
 }
 /// Install from inside the running program. A second process does it, as this one has to leave for the installed copy.
 pub fn begin() -> Done {
@@ -101,7 +107,7 @@ pub fn install() -> Done {
     for (k, v) in [
         ("DisplayName", APP),
         ("DisplayVersion", env!("CARGO_PKG_VERSION")),
-        ("Publisher", env!("CARGO_PKG_AUTHORS")),
+        ("Publisher", COMPANY),
         ("DisplayIcon", &path),
         ("InstallLocation", &home().to_string_lossy()),
         ("UninstallString", &format!("\"{path}\" --uninstall")),
@@ -179,7 +185,8 @@ pub fn failed(e: &Error) {
 
 #[cfg(test)]
 mod tests {
-    use super::starts;
+    use super::{installed_at, starts};
+    use std::path::Path;
 
     #[test]
     fn notices_that_the_copy_to_start_is_gone() {
@@ -188,5 +195,18 @@ mod tests {
         for gone in [format!("\"{here}.gone.exe\""), String::new(), r#""C:\Nowhere\velvet.exe"#.into()] {
             assert!(!starts(&gone), "{gone}");
         }
+    }
+    #[test]
+    fn recognizes_an_installer_copy_in_any_folder() {
+        let home = Path::new(r"C:\Users\A\AppData\Local\Programs\Velvet");
+        assert!(installed_at(&home.join("velvet.exe"), home));
+        let dir = std::env::temp_dir().join(format!("velvet-installed-{}", std::process::id()));
+        let exe = dir.join("velvet.exe");
+        assert!(!installed_at(&exe, home));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("unins000.exe"), "uninstaller").unwrap();
+        assert!(installed_at(&exe, home));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
