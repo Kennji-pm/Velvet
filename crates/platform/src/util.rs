@@ -1,6 +1,7 @@
 //! Small helpers shared by the other modules.
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -54,13 +55,93 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Velvet`, or `VELVET_HOME` for tests and portable use.
+fn local_app_data() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+/// Where the installer puts Velvet unless another folder is chosen.
+pub fn default_install_dir() -> PathBuf {
+    local_app_data().join("Programs").join(velvet_core::APP)
+}
+
+fn install_dir_of(exe: &Path) -> Option<PathBuf> {
+    let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    if !matches!(name.as_str(), "velvet.exe" | "velvet.old.exe" | "velvet.new.exe") {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let installed = dir.join("unins000.exe").is_file() || dir.to_string_lossy().eq_ignore_ascii_case(&default_install_dir().to_string_lossy());
+    installed.then(|| dir.to_path_buf())
+}
+
+/// The folder this copy is installed in, if it is: the one with the uninstaller beside it, or the folder `--install` uses.
+pub fn install_dir() -> Option<PathBuf> {
+    install_dir_of(&std::env::current_exe().ok()?)
+}
+
+/// Where older copies kept their settings and data.
+pub fn legacy_data_dir() -> PathBuf {
+    local_app_data().join(velvet_core::APP)
+}
+
+/// `VELVET_HOME` overrides everything. An installed copy keeps everything in its program folder, so that removing
+/// that folder removes its settings, lists and pictures too. A copy run from elsewhere uses `%LOCALAPPDATA%\Velvet`.
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("VELVET_HOME") {
         return p.into();
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(velvet_core::APP)
+    install_dir().unwrap_or_else(legacy_data_dir)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+fn adopt_into(old: &Path, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(old) else { return };
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dir.join(entry.file_name());
+        if to.exists() {
+            continue;
+        }
+        if std::fs::rename(&from, &to).is_err() {
+            if copy_tree(&from, &to).is_ok() {
+                let _ = if from.is_dir() { std::fs::remove_dir_all(&from) } else { std::fs::remove_file(&from) };
+            } else {
+                // Do not leave half a copy that would hide the original on the next try.
+                let _ = if to.is_dir() { std::fs::remove_dir_all(&to) } else { std::fs::remove_file(&to) };
+            }
+        }
+    }
+    // Only succeeds when everything moved.
+    let _ = std::fs::remove_dir(old);
+}
+
+/// Move an older `%LOCALAPPDATA%\Velvet` folder beside an installed program. Nothing already there is overwritten.
+pub fn adopt_legacy_data() {
+    if std::env::var_os("VELVET_HOME").is_some() {
+        return;
+    }
+    let Some(dir) = install_dir() else { return };
+    let old = legacy_data_dir();
+    if old == dir || !old.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    adopt_into(&old, &dir);
 }
 
 pub fn now() -> i64 {
@@ -509,12 +590,18 @@ pub fn foreground(w: HWND) {
     }
 }
 
+pub fn try_thread(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(512 * 1024)
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            f();
+        })
+        .map(drop)
+}
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        f();
-    });
-    if let Err(e) = r {
+    if let Err(e) = try_thread(name, f) {
         eprintln!("cannot start a thread: {e}");
     }
 }
@@ -529,6 +616,92 @@ pub fn end_process(code: u32) -> ! {
         let _ = TerminateProcess(GetCurrentProcess(), code);
     }
     std::process::abort()
+}
+
+fn numeric_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    let Some(mid) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { return false };
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn velvet_image(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "velvet.exe" | "velvet.old.exe" | "velvet.new.exe") || numeric_name(&name, "velvet-setup-", ".exe")
+}
+
+fn temp_script(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    numeric_name(&name, "velvet-update-", ".ps1") || numeric_name(&name, "velvet-remove-", ".ps1")
+}
+
+/// Every process that belongs to Velvet apart from this one: the shell, its guard and an update hand-over.
+pub fn other_velvet_processes() -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut out = Vec::new();
+    let me = std::process::id();
+    unsafe {
+        if let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(s, &mut e).is_ok();
+            while more {
+                if e.th32ProcessID != me && velvet_image(&text(&e.szExeFile)) {
+                    out.push(e.th32ProcessID);
+                }
+                more = Process32NextW(s, &mut e).is_ok();
+            }
+            let _ = CloseHandle(s);
+        }
+    }
+    out
+}
+
+/// End every other Velvet process before removing its files.
+pub fn stop_other_velvet_processes() {
+    for _ in 0..30 {
+        let pids = other_velvet_processes();
+        if pids.is_empty() {
+            return;
+        }
+        for pid in pids {
+            unsafe {
+                if let Ok(p) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                    let _ = TerminateProcess(p, 1);
+                    let _ = WaitForSingleObject(p, 250);
+                    let _ = CloseHandle(p);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Leftovers of an update helper: downloaded setups and the scripts that would run them.
+pub fn clean_temp_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if numeric_name(&lower, "velvet-setup-", ".exe") || temp_script(&lower) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// End the PowerShell helpers that a pending update or uninstall left behind.
+pub fn stop_temp_helpers() {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let powershell = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "$ErrorActionPreference = 'SilentlyContinue'\n\
+        Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' OR Name = 'pwsh.exe'\" | \
+        Where-Object { $_.CommandLine -match '-File\\s+\"?[^\"\\r\\n]*\\\\velvet-(update|remove)-\\d+\\.ps1' -and $_.ProcessId -ne $PID } | \
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n";
+    let _ = std::process::Command::new(powershell)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status();
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
@@ -735,6 +908,54 @@ pub fn give_back() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_the_files_of_an_update() {
+        for name in ["velvet-setup-4242.exe", "velvet-update-4242.ps1", "velvet-remove-4242.ps1"] {
+            assert!(super::numeric_name(name, "velvet-setup-", ".exe") || super::temp_script(name));
+        }
+        assert!(super::numeric_name("velvet-setup-7.exe", "velvet-setup-", ".exe"));
+        assert!(!super::numeric_name("velvet-setup-0.7.1.exe", "velvet-setup-", ".exe"));
+        assert!(!super::numeric_name("velvet-setup-.exe", "velvet-setup-", ".exe"));
+        assert!(!super::temp_script("velvet-update-4242.ps1.bak") && !super::temp_script("other-update-1.ps1"));
+        for name in ["velvet.exe", "VELVET.OLD.EXE", "velvet.new.exe", "velvet-setup-12.exe"] {
+            assert!(super::velvet_image(name), "{name}");
+        }
+        for name in ["Velvet-Setup-0.7.1.exe", "unins000.exe", "powershell.exe", "velvet-update-12.ps1"] {
+            assert!(!super::velvet_image(name), "{name}");
+        }
+    }
+    #[test]
+    fn an_installed_copy_is_known_by_the_uninstaller_beside_it() {
+        let dir = std::env::temp_dir().join(format!("velvet-install-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("velvet.exe");
+        assert!(super::install_dir_of(&exe).is_none());
+        std::fs::write(dir.join("unins000.exe"), "uninstaller").unwrap();
+        assert_eq!(super::install_dir_of(&exe), Some(dir.clone()));
+        assert_eq!(super::install_dir_of(&dir.join("velvet.old.exe")), Some(dir.clone()));
+        assert!(super::install_dir_of(&dir.join("unrelated.exe")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn older_settings_move_beside_the_program_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("velvet-adopt-{}", std::process::id()));
+        let (old, new) = (base.join("old"), base.join("new"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(old.join("stash")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("config.toml"), "old").unwrap();
+        std::fs::write(old.join("screen.json"), "old screen").unwrap();
+        std::fs::write(old.join("stash").join("a.png"), "picture").unwrap();
+        std::fs::write(new.join("config.toml"), "new").unwrap();
+        super::adopt_into(&old, &new);
+        assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(new.join("screen.json")).unwrap(), "old screen");
+        assert_eq!(std::fs::read_to_string(new.join("stash").join("a.png")).unwrap(), "picture");
+        assert_eq!(std::fs::read_to_string(old.join("config.toml")).unwrap(), "old", "a conflicting old file stays");
+        assert!(!old.join("screen.json").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
     #[test]
     fn no_whole_drive_goes_to_the_recycle_bin() {
         assert!([r"C:\a.txt", r"D:\Old things\", r"\\server\share\a.txt"].iter().all(|f| super::can_go(f)));

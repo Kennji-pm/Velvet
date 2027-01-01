@@ -84,17 +84,24 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupA
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Velvet"; Flags: dontcreatekey uninsdeletevalue
 
 [UninstallDelete]
-Type: files; Name: "{app}\velvet.old.exe"
-Type: files; Name: "{app}\velvet.new.exe"
-Type: dirifempty; Name: "{app}\resources"
-Type: dirifempty; Name: "{app}\licenses"
-Type: dirifempty; Name: "{app}"
+; Settings, lists and pictures live in the program folder, as do update leftovers.
+Type: filesandordirs; Name: "{app}"
+; Older copies kept their data in LocalAppData before moving beside the program.
+Type: filesandordirs; Name: "{localappdata}\Velvet"
+Type: files; Name: "{userprograms}\Velvet.lnk"
+Type: files; Name: "{userdesktop}\Velvet.lnk"
 
 [Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  LegacyUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Velvet';
+
 var
   HadRunValue: Boolean;
   WasInstalled: Boolean;
   TaskDefaultsApplied: Boolean;
+  UninstallPrepared: Boolean;
 
 function InitializeSetup: Boolean;
 begin
@@ -137,4 +144,191 @@ end;
 function WantsFreshAutostart: Boolean;
 begin
   Result := WantsAutostart and not HadRunValue;
+end;
+
+function CloseHelperScript: String;
+begin
+  Result :=
+    '$ErrorActionPreference = "SilentlyContinue"' + #13#10 +
+    '$names = "^velvet(\.old|\.new|-setup-\d+)?\.exe$"' + #13#10 +
+    '$helpers = "^(powershell|pwsh)\.exe$"' + #13#10 +
+    '$pending = ''-File\s+"?[^"\r\n]*\\velvet-(update|remove)-\d+\.ps1''' + #13#10 +
+    '$left = 1' + #13#10 +
+    'for ($i = 0; $i -lt 60; $i++) {' + #13#10 +
+    '  $procs = @()' + #13#10 +
+    '  $queried = $false' + #13#10 +
+    '  try {' + #13#10 +
+    '    $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)' + #13#10 +
+    '    $queried = $true' + #13#10 +
+    '  } catch {' + #13#10 +
+    '    $all = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object {' + #13#10 +
+    '      [pscustomobject]@{ Name = $_.ProcessName + ".exe"; ProcessId = $_.Id; CommandLine = "" }' + #13#10 +
+    '    })' + #13#10 +
+    '  }' + #13#10 +
+    '  $procs = @($all | Where-Object {' + #13#10 +
+    '    ($_.Name -match $names) -or (($_.Name -match $helpers) -and ($_.CommandLine -match $pending))' + #13#10 +
+    '  })' + #13#10 +
+    '  if ($procs.Count -eq 0) {' + #13#10 +
+    '    if ($queried) { $left = 0 }' + #13#10 +
+    '    break' + #13#10 +
+    '  }' + #13#10 +
+    '  foreach ($p in $procs) {' + #13#10 +
+    '    if ($p.ProcessId -ne $PID) {' + #13#10 +
+    '      Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '  if (-not $queried) { break }' + #13#10 +
+    '  Start-Sleep -Milliseconds 100' + #13#10 +
+    '}' + #13#10 +
+    '$tmp = $env:TEMP' + #13#10 +
+    'if (-not $tmp) { $tmp = [IO.Path]::GetTempPath() }' + #13#10 +
+    'Get-ChildItem -LiteralPath $tmp -Force -File -ErrorAction SilentlyContinue | Where-Object {' + #13#10 +
+    '  ($_.Name -match "^velvet-setup-\d+\.exe$") -or ($_.Name -match $pending)' + #13#10 +
+    '} | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }' + #13#10 +
+    'exit $left';
+end;
+
+function OnlyDigits(const S: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := Length(S) > 0;
+  for I := 1 to Length(S) do
+    if (S[I] < '0') or (S[I] > '9') then
+      Result := False;
+end;
+
+function NumberedFile(const Name, Prefix, Suffix: String): Boolean;
+var
+  Lower, Middle: String;
+begin
+  Result := False;
+  Lower := LowerCase(Name);
+  if Length(Lower) <= Length(Prefix) + Length(Suffix) then
+    exit;
+  if (Copy(Lower, 1, Length(Prefix)) <> Prefix) or
+     (Copy(Lower, Length(Lower) - Length(Suffix) + 1, Length(Suffix)) <> Suffix) then
+    exit;
+  Middle := Copy(Lower, Length(Prefix) + 1, Length(Lower) - Length(Prefix) - Length(Suffix));
+  Result := OnlyDigits(Middle);
+end;
+
+procedure DeleteTempLike(const Dir, Pattern, Prefix, Suffix: String);
+var
+  FindRec: TFindRec;
+begin
+  if not FindFirst(Dir + Pattern, FindRec) then
+    exit;
+  try
+    repeat
+      if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+         NumberedFile(FindRec.Name, Prefix, Suffix) then
+        DeleteFile(Dir + FindRec.Name);
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+procedure CleanTempFiles;
+var
+  Dir: String;
+begin
+  Dir := GetEnv('TEMP');
+  if Dir = '' then
+    Dir := GetEnv('TMP');
+  if Dir = '' then
+    exit;
+  if Copy(Dir, Length(Dir), 1) <> '\' then
+    Dir := Dir + '\';
+  DeleteTempLike(Dir, 'velvet-setup-*.exe', 'velvet-setup-', '.exe');
+  DeleteTempLike(Dir, 'velvet-update-*.ps1', 'velvet-update-', '.ps1');
+  DeleteTempLike(Dir, 'velvet-remove-*.ps1', 'velvet-remove-', '.ps1');
+end;
+
+procedure KillImage(const Image: String);
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "' + Image + '" /T', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+procedure KillSetupImages;
+var
+  Dir: String;
+  FindRec: TFindRec;
+begin
+  Dir := GetEnv('TEMP');
+  if Dir = '' then
+    Dir := GetEnv('TMP');
+  if Dir = '' then
+    exit;
+  if Copy(Dir, Length(Dir), 1) <> '\' then
+    Dir := Dir + '\';
+  if FindFirst(Dir + 'velvet-setup-*.exe', FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+           NumberedFile(FindRec.Name, 'velvet-setup-', '.exe') then
+          KillImage(FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure PrepareUninstall;
+var
+  ScriptPath: String;
+  RestoreExe: String;
+  Code: Integer;
+  HelperRan: Boolean;
+begin
+  // Close every Velvet process first, including guards, update helpers and downloaded setups.
+  ScriptPath := ExpandConstant('{tmp}\velvet-uninstall-close.ps1');
+  HelperRan := False;
+  if SaveStringToFile(ScriptPath, CloseHelperScript, False) then
+  begin
+    HelperRan := Exec(
+      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + ScriptPath + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if not HelperRan then
+      Log('Could not run the Velvet process cleanup helper.');
+    if HelperRan and (Code <> 0) then
+      Log('Some Velvet processes could not be closed.');
+    DeleteFile(ScriptPath);
+  end
+  else
+    Log('Could not write the Velvet process cleanup helper.');
+  // The named processes are cheap to check again and cover a helper that could not run at all.
+  KillImage('velvet.exe');
+  KillImage('velvet.old.exe');
+  KillImage('velvet.new.exe');
+  KillSetupImages;
+  CleanTempFiles;
+  // Give the Windows taskbar back while the program and its data are still there.
+  RestoreExe := ExpandConstant('{app}\velvet.exe');
+  if FileExists(RestoreExe) then
+  begin
+    if Exec(RestoreExe, '--restore', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+      Log('Velvet restored the Windows taskbar.')
+    else
+      Log('Could not restore the Windows taskbar.');
+  end;
+  // Remove entries left by old copies outside the uninstaller's own bookkeeping.
+  RegDeleteValue(HKCU64, RunKey, 'Velvet');
+  RegDeleteValue(HKCU64, ApprovedKey, 'Velvet');
+  RegDeleteKeyIncludingSubkeys(HKCU64, LegacyUninstallKey);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) and not UninstallPrepared then
+  begin
+    UninstallPrepared := True;
+    PrepareUninstall;
+  end;
 end;

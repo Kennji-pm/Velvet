@@ -64,6 +64,7 @@ pub static LOCKS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
+static STARTING: AtomicBool = AtomicBool::new(false);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -586,27 +587,50 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
-/// Install the hook. Does nothing if it is already there. If Windows refuses, the next call tries again.
+/// Whether the keyboard hook is installed and its thread is listening.
+pub fn active() -> bool {
+    THREAD.load(Relaxed) != 0
+}
+
+/// Install the hook. Does nothing if it is already there or being installed. If Windows refuses, the next call tries again.
 pub fn start(post: Post<Key>) {
-    if THREAD.load(Relaxed) != 0 {
+    if THREAD.load(Relaxed) != 0 || STARTING.swap(true, Relaxed) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    crate::util::thread("keys", move || unsafe {
+    let spawned = crate::util::try_thread("keys", move || unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         STATE.set((Machine::default(), Some(post)));
-        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else { return };
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(windows::Win32::Foundation::HINSTANCE(module.0)), 0) else {
+            STARTING.store(false, Relaxed);
+            let _ = tx.send(false);
+            return;
+        };
         THREAD.store(GetCurrentThreadId(), Relaxed);
-        let _ = tx.send(());
+        STARTING.store(false, Relaxed);
+        let _ = tx.send(true);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {}
         let _ = UnhookWindowsHookEx(h);
         THREAD.store(0, Relaxed);
+        STARTING.store(false, Relaxed);
     });
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    if spawned.is_err() {
+        STARTING.store(false, Relaxed);
+        return;
+    }
+    let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
 }
 /// Remove the hook entirely.
 pub fn stop() {
+    // A hook that is still being installed must not slip past the stop.
+    for _ in 0..100 {
+        if !STARTING.load(Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let t = THREAD.load(Relaxed);
     if t != 0 {
         unsafe {

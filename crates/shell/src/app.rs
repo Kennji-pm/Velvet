@@ -969,6 +969,8 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Look => {
+                // Windows may have refused the hook while starting; keep trying while it is wanted.
+                let keys_wanted = self.take_keys();
                 // Win+Shift+Arrow moves a window to another screen without a word.
                 let own = self.screens.len() > 1 && self.st.cfg.bar.apps_on != AppsOn::Everywhere;
                 if own && self.st.wins.iter().any(|w| wins::monitor_of(w.hwnd) != w.monitor) {
@@ -983,7 +985,8 @@ impl App {
                     // Over a program that runs as administrator no keys are heard.
                     self.look_at_keyboard();
                 }
-                self.after(Tick::Look, self.pause());
+                let wait = if keys_wanted && !keys::active() { 250 } else { self.pause() };
+                self.after(Tick::Look, wait);
             }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
@@ -2178,7 +2181,7 @@ impl App {
             self.volume_shown();
         }
     }
-    fn take_keys(&self) {
+    fn take_keys(&self) -> bool {
         let g = &self.st.cfg.general;
         let on = !self.run.trial && !self.game;
         let win_only = !self.run.trial && self.game && g.win_key;
@@ -2196,11 +2199,13 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        let wanted = win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks);
+        if wanted {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
         }
+        wanted
     }
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
@@ -3577,6 +3582,7 @@ fn taken(covered: &[isize], screen: isize) -> bool {
 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
+    util::adopt_legacy_data();
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
     // Animations need it for as long as the thread runs.
     let _queue =

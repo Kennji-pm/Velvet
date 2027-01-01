@@ -1337,6 +1337,7 @@ mod tests {
         let stays = [
             "general.name",
             "general.welcomed",
+            "general.keys_repaired",
             "games.exes",
             "bar.pins",
             "bar.start_pins",

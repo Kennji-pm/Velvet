@@ -68,7 +68,10 @@ fn main() {
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
-        "--restore" => guard::give_back(),
+        "--restore" => {
+            util::adopt_legacy_data();
+            guard::give_back();
+        }
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {
@@ -76,7 +79,10 @@ fn main() {
             }
         }
         "--install" => end(install::install()),
-        "--uninstall" => end(install::uninstall()),
+        "--uninstall" => {
+            util::adopt_legacy_data();
+            end(install::uninstall());
+        }
         "--version" => println!("{} {}", velvet_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
@@ -87,6 +93,7 @@ fn main() {
 }
 
 fn run(trial: bool) {
+    util::adopt_legacy_data();
     let since = Instant::now();
     while !guard::alone() {
         // One that is about to end no longer answers. Then this one takes its place.

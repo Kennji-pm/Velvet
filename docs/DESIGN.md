@@ -157,7 +157,8 @@ command its button has, and ours opens (`shell/start.rs`). While theirs is open,
 ours was open already, the key was meant to close it, and it stays closed. Win+E and the like, and Alt+Tab, are left to Windows there.
 
 Who wants the Start menu of Windows can have it. Then the hook leaves Win alone and Ctrl+Esc to Windows, nothing is closed any more, and our button
-presses Ctrl+Esc: a hidden taskbar may not listen to its own command.
+presses Ctrl+Esc: a hidden taskbar may not listen to its own command. Old settings that had left the Windows key to Windows are repaired once; the
+marker in the settings file keeps a later choice to turn it off. If Windows refuses the hook while starting, the shell tries again until it is active.
 
 Not everything that changes the volume is a key. A gesture on the touchpad goes straight to Explorer, which shows its bubble. When that window
 appears and the volume changes at the same moment, the window is hidden and the pill speaks instead (`core/bubble.rs`). One without the other is
@@ -571,11 +572,19 @@ download goes to `%TEMP%`, and a PowerShell helper waits for Velvet to end, runs
 again and removes the helper and the setup. The setup keeps the chosen folder and whether Velvet starts with Windows, using the standard per-user
 `Run` entry. If a release has no setup, the installed copy falls back to replacing `velvet.exe` as above.
 
+Uninstalling first closes every Velvet process, including its guard, update helpers and download setup, restores the Windows taskbar, and then
+removes the shortcuts, the startup entries, the uninstaller's registry entry and the whole program folder with everything kept in it. The old
+`%LOCALAPPDATA%\Velvet` folder and leftover update files in `%TEMP%` are removed as well. The setup uninstaller does this itself; the built-in
+`--uninstall` delegates to it when present and otherwise follows the same order.
+
 So these have to stay as they are, because older versions rely on them: the names of the files in a release, and the answer to `--version`.
 
 ## Files
 
-In `%LOCALAPPDATA%\Velvet` (or the folder in `VELVET_HOME`):
+In the folder chosen with `VELVET_HOME`; otherwise in the program folder for an installed copy (the one with the setup uninstaller beside it,
+or the default `%LOCALAPPDATA%\Programs\Velvet` folder), or in `%LOCALAPPDATA%\Velvet` for a copy run from anywhere else. An installed copy takes
+over an older `%LOCALAPPDATA%\Velvet` folder when it starts, or when its setup is about to remove it: each file moves beside the program, and a
+file already there is kept. That way an update keeps the data and an uninstall removes it with the program folder.
 
 | | |
 |---|---|

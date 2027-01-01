@@ -405,6 +405,9 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
+    /// Older settings could keep the Windows key switched off after the welcome page; repair them once.
+    #[serde(default)]
+    pub keys_repaired: bool,
 }
 
 /// Alt+Tab, unless it is left to Windows.
@@ -1047,6 +1050,7 @@ impl Default for General {
             second_calendar: Calendar::Off,
             welcomed: false,
             updates: true,
+            keys_repaired: false,
         }
     }
 }
@@ -1291,6 +1295,16 @@ impl Config {
         if let Some(monday) = t.get("general").filter(|g| g.get("week").is_none()).and_then(|g| g.get("week_starts_monday")?.as_bool()) {
             c.general.week = if monday { Week::Monday } else { Week::Sunday };
         }
+        // Settings from before this version may have had the Windows key left to Windows, often together
+        // with Alt+Tab by the welcome page. Put the shell's keys back on once; the marker keeps later choices.
+        if t.get("general").and_then(|g| g.as_table()).is_some_and(|g| !g.contains_key("keys_repaired")) {
+            let both_off = !c.general.win_key && !c.general.alt_tab;
+            c.general.win_key = true;
+            if both_off {
+                c.general.alt_tab = true;
+            }
+            c.general.keys_repaired = true;
+        }
         c.repair();
         c
     }
@@ -1390,6 +1404,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_settings_get_the_windows_key_back_once() {
+        let old = Config::parse("[general]\nwin_key = false\nalt_tab = false\nwelcomed = true\n");
+        assert!(old.general.win_key && old.general.alt_tab && old.general.keys_repaired);
+        // The saved file now carries the marker, so a later deliberate choice stays off.
+        let saved = old.text().unwrap();
+        assert!(saved.contains("keys_repaired = true"));
+        let chosen = Config::parse(&saved.replace("win_key = true", "win_key = false").replace("alt_tab = true", "alt_tab = false"));
+        assert!(!chosen.general.win_key && !chosen.general.alt_tab);
+        // Only Alt+Tab off in an old file was a choice of its own; the Windows key still comes back.
+        let alt = Config::parse("[general]\nwin_key = false\nalt_tab = false\n");
+        assert!(alt.general.win_key && alt.general.alt_tab);
+        let only_alt = Config::parse("[general]\nwin_key = true\nalt_tab = false\n");
+        assert!(only_alt.general.win_key && !only_alt.general.alt_tab);
+    }
     #[test]
     fn a_reset_touches_only_what_it_names() {
         let mut c = Config::default();

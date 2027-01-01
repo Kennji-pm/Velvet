@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use velvet_core::i18n::tr;
 use velvet_core::APP;
-use velvet_platform::{apps, taskbar, util};
+use velvet_platform::{apps, util};
 use windows::core::{w, Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -21,6 +21,7 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Velvet";
+const REMOVE_SETUP: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E3D7C2A-4B5F-49A1-9C6E-2A7D1B3E5F90}_is1";
 /// The studio behind Velvet; `_kennji` stays the author.
 const COMPANY: &str = "Vastellic Interactive Studios";
 
@@ -61,17 +62,29 @@ fn folder(var: &str, rest: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(rest)
 }
 fn home() -> PathBuf {
-    folder("LOCALAPPDATA", r"Programs\Velvet")
+    util::default_install_dir()
 }
 fn shortcut() -> PathBuf {
     folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Velvet.lnk")
+}
+fn desktop_shortcut() -> PathBuf {
+    folder("USERPROFILE", r"Desktop\Velvet.lnk")
 }
 
 /// Ask the running copy to leave, and wait until its file is free.
 fn stop(file: &Path) -> Done {
     call(Call::Quit);
-    for _ in 0..60 {
-        if !file.exists() || std::fs::OpenOptions::new().write(true).open(file).is_ok() {
+    let free = || !file.exists() || std::fs::OpenOptions::new().write(true).open(file).is_ok();
+    for _ in 0..30 {
+        if free() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A guard or a hand-over copy may still hold the file after the shell has gone.
+    util::stop_other_velvet_processes();
+    for _ in 0..30 {
+        if free() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -85,7 +98,7 @@ fn installed_at(exe: &Path, home: &Path) -> bool {
     exe == home.join("velvet.exe") || exe.parent().is_some_and(|dir| dir.join("unins000.exe").is_file())
 }
 pub fn installed() -> bool {
-    installed_at(&exe(), &home())
+    util::install_dir().is_some() || installed_at(&exe(), &home())
 }
 /// Install from inside the running program. A second process does it, as this one has to leave for the installed copy.
 pub fn begin() -> Done {
@@ -131,7 +144,8 @@ pub fn install() -> Done {
 
 /// After an update: *Installed apps* in Windows should show the version that is there now.
 pub fn refresh() {
-    let to = home().join("velvet.exe");
+    let dir = util::install_dir().unwrap_or_else(home);
+    let to = dir.join("velvet.exe");
     if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
         return;
     }
@@ -140,37 +154,100 @@ pub fn refresh() {
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
 }
 
-/// Undo all of it. Settings and lists are deleted only when the user says so.
+fn ps_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A running program cannot delete its own folder. This waits until it has ended, then removes the whole tree.
+fn schedule_remove_dir(dir: &Path) {
+    schedule_remove_of(std::process::id(), dir);
+}
+fn schedule_remove_of(pid: u32, dir: &Path) {
+    let script = std::env::temp_dir().join(format!("velvet-remove-{pid}.ps1"));
+    let body = format!(
+        "\u{feff}$ErrorActionPreference = 'SilentlyContinue'\n\
+         try {{ $p = [System.Diagnostics.Process]::GetProcessById({pid}); if ($p) {{ [void]$p.WaitForExit(30000) }} }} catch {{}}\n\
+         Start-Sleep -Milliseconds 300\n\
+         for ($i = 0; $i -lt 30; $i++) {{\n\
+         \x20 Remove-Item -LiteralPath {dir} -Recurse -Force\n\
+         \x20 if (-not (Test-Path -LiteralPath {dir})) {{ break }}\n\
+         \x20 Start-Sleep -Milliseconds 200\n\
+         }}\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force\n",
+        dir = ps_text(&dir.to_string_lossy()),
+    );
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let powershell = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let started = std::fs::write(&script, body).is_ok()
+        && Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+            .arg(&script)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0)
+            .spawn()
+            .is_ok();
+    if !started {
+        let _ = std::fs::remove_file(&script);
+        let to = dir.join("velvet.exe");
+        let line = format!("/C ping -n 3 127.0.0.1 >nul & del /q \"{}\" & rmdir /s /q \"{}\"", to.display(), dir.display());
+        let _ = Command::new(util::system("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn();
+    }
+}
+
+/// Undo all of it: close every Velvet process first, then remove the program together with its settings and data.
 pub fn uninstall() -> Done {
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
     if ask(tr("Remove Velvet from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());
     }
-    let to = home().join("velvet.exe");
-    call(Call::Quit);
-    std::thread::sleep(Duration::from_millis(1500));
-    taskbar::restore();
-    set_autostart(false)?;
-    let _ = std::fs::remove_file(shortcut());
-    crate::update::clean_beside(&to);
-    util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
-    // A folder chosen by a variable may hold more than our files.
-    let ours = std::env::var_os("VELVET_HOME").is_none() && util::data_dir().exists();
-    if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-        let _ = std::fs::remove_dir_all(util::data_dir());
-    } else if ours {
-        velvet_core::store::forget(&util::data_dir());
+    let current = exe();
+    // Setup installs an uninstaller beside the program; it knows about upgrades, shortcuts and its registry entry.
+    if let Some(dir) = current.parent() {
+        let uninstaller = dir.join("unins000.exe");
+        if uninstaller.is_file() {
+            let spawn = || Command::new(&uninstaller).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+            if let Ok(_) = spawn() {
+                // The uninstaller closes all Velvet processes, including this one, and deletes everything.
+                return Ok(());
+            }
+        }
     }
-    ask(tr("Velvet has been removed."), MB_OK | MB_ICONINFORMATION);
-    if exe() == to {
-        // A running program cannot delete itself, so a command does it a moment later:
-        // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new(util::system("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
+    let home = home();
+    let to = home.join("velvet.exe");
+    // Ask the shell to leave gracefully, then make sure neither it nor its guard or hand-over copy remains.
+    call(Call::Quit);
+    std::thread::sleep(Duration::from_millis(500));
+    util::stop_temp_helpers();
+    util::stop_other_velvet_processes();
+    util::clean_temp_files();
+    crate::guard::give_back();
+    let _ = set_autostart(false);
+    let _ = std::fs::remove_file(shortcut());
+    let _ = std::fs::remove_file(desktop_shortcut());
+    crate::update::clean_beside(&to);
+    if current != to {
+        crate::update::clean_beside(&current);
+    }
+    let _ = util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
+    let _ = util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE_SETUP);
+    if std::env::var_os("VELVET_HOME").is_none() {
+        let data = util::data_dir();
+        let legacy = util::legacy_data_dir();
+        let _ = std::fs::remove_dir_all(&data);
+        if legacy != data {
+            let _ = std::fs::remove_dir_all(&legacy);
+        }
+    }
+    if current == to {
+        schedule_remove_dir(&home);
     } else {
         let _ = std::fs::remove_file(&to);
-        let _ = std::fs::remove_dir(home());
+        let _ = std::fs::remove_dir_all(&home);
     }
+    ask(tr("Velvet has been removed."), MB_OK | MB_ICONINFORMATION);
     Ok(())
 }
 
@@ -185,7 +262,7 @@ pub fn failed(e: &Error) {
 
 #[cfg(test)]
 mod tests {
-    use super::{installed_at, starts};
+    use super::{installed_at, schedule_remove_of, starts};
     use std::path::Path;
 
     #[test]
@@ -208,5 +285,26 @@ mod tests {
         std::fs::write(dir.join("unins000.exe"), "uninstaller").unwrap();
         assert!(installed_at(&exe, home));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_folder_is_removed_after_its_program_has_ended() {
+        let dir = std::env::temp_dir().join(format!("velvet-remove-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested").join("data.txt"), "kept until removed").unwrap();
+        let mut p = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let pid = p.id();
+        let _ = p.wait();
+        schedule_remove_of(pid, &dir);
+        let script = std::env::temp_dir().join(format!("velvet-remove-{pid}.ps1"));
+        for _ in 0..120 {
+            if !dir.exists() && !script.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&script);
+        panic!("the folder or its removal script stayed behind");
     }
 }
